@@ -1,0 +1,11 @@
+*.o
+*.so
+*.dynlib
+*.core
+
+.vscode/*
+*.dSYM/
+bin
+tests/tests
+
+orbs-release-mgmt

@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -285,8 +286,6 @@ tag_cmd(rattler_cmd *cmd, int argc, char **argv)
     RATTLER_UNUSED(argc);
 
     const char *repo_name = argv[0];
-    const char *tag_name = argv[1];
-
     if (!validate_repo(repo_name)) {
         printf("error: invalid repo '%s'\n", repo_name);
         return;
@@ -298,11 +297,26 @@ tag_cmd(rattler_cmd *cmd, int argc, char **argv)
         return;
     }
 
+    const char *tag_name = argv[1];
+
+    const char *path_flag = rattler_flag_string(cmd, "path");
+    const bool dry_run_flag = rattler_flag_bool(cmd, "dry-run");
+
+    if (dry_run_flag) {
+        printf("dry-run: would create tag '%s' for repo '%s/%s'\n",
+            tag_name, org, repo_name);
+        git_libgit2_shutdown();
+        return;
+    }
+
     git_libgit2_init();
 
     git_repository *repo = NULL;
-    if (git_repository_open(&repo, "./.git") != 0) {
+    char repo_path[PATH_MAX];
+    snprintf(repo_path, PATH_MAX, "%s/%s", path_flag, repo_name);
+    if (git_repository_open(&repo, repo_path) != 0) {
         printf("error: failed to open repository\n");
+        git_libgit2_shutdown();
         return;
     }
 
@@ -310,6 +324,7 @@ tag_cmd(rattler_cmd *cmd, int argc, char **argv)
     if (git_revparse_single(&target_commit, repo, "HEAD") != 0) {
         printf("error: failed to resolve HEAD commit\n");
         git_repository_free(repo);
+        git_libgit2_shutdown();
         return;
     }
 
@@ -404,6 +419,8 @@ main(int argc, char **argv)
     rattler_cmd *tag = rattler_new_command("tag [flags] <repo>", "", "");
     tag->cmd = tag_cmd;
     rattler_set_args(tag, 2, 2);
+    rattler_flags_string(tag, "path", 'p', ".", "path to the git repository");
+    rattler_flags_bool(tag, "dry-run", 'd', false, "perform a dry run without creating a tag");
 
     rattler_add_command(root, list);
     rattler_add_command(root, tag);

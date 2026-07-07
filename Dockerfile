@@ -7,6 +7,7 @@ RUN apt update && apt upgrade -y && \
         git \
         libcurl4-openssl-dev \
         libjansson-dev \
+        libgit2-dev \
         libyaml-dev && \
         rm -rf /var/lib/apt/lists/*
 

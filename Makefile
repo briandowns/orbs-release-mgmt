@@ -9,7 +9,7 @@ CFLAGS  = -std=c2x -Wall -Wextra -fpic \
           -Dbin_name=$(BINARY) \
           -Dcharts_compare_version=$(VERSION) \
 		  -Dgit_sha=$(shell git rev-parse HEAD)
-LDFLAGS = -lm -lcurl -lyaml -lrattler -ljansson -lgithub
+LDFLAGS = -lm -lcurl -lyaml -lrattler -ljansson -lgithub -lgit2
 PREFIX = /usr/local
 
 MACOS_MANPAGE_LOC = /usr/share/man

@@ -9,12 +9,24 @@
 #include <time.h>
 
 #include <curl/curl.h>
+#include <git2.h>
 #include <github.h>
 #include <jansson.h>
 #include <rattler.h>
 
 #define STR1(x) #x
 #define STR(x) STR1(x)
+
+#define APPCO_CATALOG_URL "https://dp.apps.rancher.io/v2/_catalog"
+#define CHARTS_INDEX_URL \
+    "https://raw.githubusercontent.com/rancher/charts/refs/heads/%s/index.yaml"
+
+#define RELESSE_TEMPLATE "{\"tag_name\":\"%s\"," \
+        \"target_commitish\":\"%s\"," \
+        \"name\":\"%s\"," \
+        \"body\":\"\"," \
+        \"draft\":true,\"prerelease\":false," \
+        \"generate_release_notes\":false}";
 
 typedef struct {
     const char *org;
@@ -42,17 +54,70 @@ static const org_repo_entry repositories[] = {
     { "rancher", "ci-image" },
     { "rancherlabs", "dep-fetch" },
     { "rancherlabs", "scc-product-version-verifier" },
-
 };
 
 const size_t repositories_len = sizeof(repositories) / sizeof(repositories[0]);
 
+/**
+ * repo_lookup_by_org receives an org name and returns the repo name or NULL.
+ */
+static const char*
+repo_lookup_by_org(const char *org)
+{
+    for (size_t i = 0; i < repositories_len; i++) {
+        if (strcmp(org, repositories[i].org) == 0) {
+            return repositories[i].repo;
+        }
+    }
+
+    return NULL;
+}
+
+/**
+ * org_lookup_by_repo receives a repo name and returns the org name or NULL.
+ */
+static const char*
+org_lookup_by_repo(const char *repo)
+{
+    for (size_t i = 0; i < repositories_len; i++) {
+        if (strcmp(repo, repositories[i].repo) == 0) {
+            return repositories[i].org;
+        }
+    }
+
+    return NULL;
+}
+
+/**
+ * validate_repo receives a repo name and returns true if the repo exists.
+ */
+static bool
+validate_repo(const char *repo)
+{
+    for (size_t i = 0; i < repositories_len; i++) {
+        if (strcmp(repo, repositories[i].repo) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * validate_format_flag receives a format string and returns true if the format
+ * is valid.
+ */
 static bool
 validate_format_flag(const char *format)
 {
     return strcmp(format, "text") == 0 || strcmp(format, "json") == 0;
 }
 
+/**
+ * parse_date receives a date string and a pointer to a time_t variable. It
+ * parses the date string and stores the result in the time_t variable. Returns
+ * 0 on success, 1 on failure.
+ */
 static int
 parse_date(const char *s, time_t *out)
 {
@@ -86,7 +151,7 @@ list_cmd(rattler_cmd *cmd, int argc, char **argv)
         format_flag = "text";
 
         if (!validate_format_flag(format_flag)) {
-            fprintf(stderr, "error: invalid format flag value '%s'\n", format_flag);
+            printf("error: invalid format flag value '%s'\n", format_flag);
             return;
         }
     }
@@ -104,7 +169,8 @@ list_cmd(rattler_cmd *cmd, int argc, char **argv)
     time_t created_at = 0;
     if (created_at_flag != NULL && created_at_flag[0] != '\0') {
         if (parse_date(created_at_flag, &created_at) != 0) {
-            fprintf(stderr, "error: invalid created-at flag value '%s'\n", created_at_flag);
+            printf("error: invalid created-at flag value '%s'\n",
+                created_at_flag);
             return;
         }
     }
@@ -134,8 +200,8 @@ list_cmd(rattler_cmd *cmd, int argc, char **argv)
 
                 json_t *root = json_loads(res->resp, 0, &error);
                 if (root == NULL) {
-                    fprintf(stderr, "error: parsing JSON line %d: %s\n",
-                        error.line, error.text);
+                    printf("error: parsing JSON line %d: %s\n", error.line,
+                        error.text);
                     gh_client_response_free(res);
                     return;
                 }
@@ -155,8 +221,8 @@ list_cmd(rattler_cmd *cmd, int argc, char **argv)
                 if (res->resp != NULL) {
                     json_t *root = json_loads(res->resp, 0, &error);
                     if (root == NULL) {
-                        fprintf(stderr, "error: parsing JSON line %d: %s\n",
-                            error.line, error.text);
+                        printf("error: parsing JSON line %d: %s\n", error.line,
+                            error.text);
                         gh_client_response_free(res);
                         return;
                     }
@@ -212,12 +278,110 @@ list_cmd(rattler_cmd *cmd, int argc, char **argv)
     return;
 }
 
+static void
+tag_cmd(rattler_cmd *cmd, int argc, char **argv)
+{
+    RATTLER_UNUSED(cmd);
+    RATTLER_UNUSED(argc);
+
+    const char *repo_name = argv[0];
+    const char *tag_name = argv[1];
+
+    if (!validate_repo(repo_name)) {
+        printf("error: invalid repo '%s'\n", repo_name);
+        return;
+    }
+
+    const char *org = org_lookup_by_repo(repo_name);
+    if (org == NULL) {
+        printf("error: could not find org for repo '%s'\n", repo_name);
+        return;
+    }
+
+    git_libgit2_init();
+
+    git_repository *repo = NULL;
+    if (git_repository_open(&repo, "./.git") != 0) {
+        printf("error: failed to open repository\n");
+        return;
+    }
+
+    git_object *target_commit = NULL;
+    if (git_revparse_single(&target_commit, repo, "HEAD") != 0) {
+        printf("error: failed to resolve HEAD commit\n");
+        git_repository_free(repo);
+        return;
+    }
+
+	git_config *config = NULL;
+	git_config *global = NULL;
+	git_buf name_buf = GIT_BUF_INIT;
+	git_buf email_buf = GIT_BUF_INIT;
+
+	int rc = git_config_open_default(&config);
+	if (rc != 0) {
+		printf("error: git_config_open_default\n");
+		goto cleanup;
+	}
+
+	rc = git_config_open_level(&global, config, GIT_CONFIG_LEVEL_GLOBAL);
+	if (rc != 0) {
+		printf("error: git_config_open_level\n");
+		goto cleanup;
+	}
+
+	rc = git_config_get_string_buf(&name_buf, global, "user.name");
+	if (rc == GIT_ENOTFOUND) {
+		printf("error: user.name not found\n");
+        goto cleanup;
+	} else {
+		printf("error: failed to get user.name\n");
+        goto cleanup;
+	} 
+
+	git_buf_dispose(&name_buf);
+
+	rc = git_config_get_string_buf(&email_buf, global, "user.email");
+	if (rc == GIT_ENOTFOUND) {
+		printf("error: user.email not found\n");
+        goto cleanup;
+	} else {
+		printf("error: failed to get user.email\n");
+        goto cleanup;
+	}
+
+    git_signature *tagger = NULL;
+    rc = git_signature_now(&tagger, name_buf.ptr, email_buf.ptr);
+    if (rc != 0) {
+        printf("error: failed to create signature\n");
+        goto cleanup;
+    }
+
+    git_oid tag_oid;
+    // rc = git_tag_create(&tag_oid,repo, tag_name, target_commit, tagger, tag_name, 0);
+    // if (rc != 0) {
+    //     printf("error: failed to create tag\n");
+    //     goto cleanup;
+    // }
+
+    git_signature_free(tagger);
+
+cleanup:
+    git_buf_dispose(&name_buf);
+	git_buf_dispose(&email_buf);
+	git_config_free(global);
+	git_config_free(config);
+    git_repository_free(repo);
+	git_libgit2_shutdown();
+    
+}
+
 int
 main(int argc, char **argv)
 {
     char *token = getenv("GITHUB_TOKEN");
     if (token == NULL || token[0] == '\0') {
-        fprintf(stderr, "github token not set in environment or invalid\n");
+        printf("error: github token not set in environment or invalid\n");
         return 1;
     }
     gh_client_init(token);
@@ -227,7 +391,8 @@ main(int argc, char **argv)
         "Central command for Orbs release tasks.");
     rattler_set_version(root, STR(charts_compare_version));
 
-    rattler_cmd *list = rattler_new_command("list [flags] <type>", "", "");
+    rattler_cmd *list = rattler_new_command("list [flags] <type>", "",
+        "List Orbs release related information. Type can be 'releases'\n");
     list->cmd = list_cmd;
     rattler_set_args(list, 1, 1);
     rattler_flags_string(list, "format", 'f', "text", "text or json");
@@ -236,7 +401,12 @@ main(int argc, char **argv)
     rattler_flags_string(list, "created-at", 't', "", "show releases created after date (YYYY-MM-DD)");
     rattler_flags_bool(list, "latest", 'l', false, "show latest release tag");
 
+    rattler_cmd *tag = rattler_new_command("tag [flags] <repo>", "", "");
+    tag->cmd = tag_cmd;
+    rattler_set_args(tag, 2, 2);
+
     rattler_add_command(root, list);
+    rattler_add_command(root, tag);
 
     int rc = rattler_execute(root, argc, argv);
 
